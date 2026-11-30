@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::time::timeout;
-use tracing::info;
+use tracing::{info, Instrument};
 
-use super::state::{get_session, SftpState};
+use super::state::{get_session, open_upload_session, SftpState};
 use super::types::TransferProgress;
 use super::errors::*;
+use super::upload::UploadSession;
 
 #[tauri::command]
 pub async fn sftp_upload(
@@ -34,11 +35,14 @@ pub async fn sftp_upload(
             .unwrap_or_else(|| "unknown".to_string())
     });
 
-    let result = if local.is_dir() {
-        upload_dir_recursive(session_id, local, &remote_dir, &transfer_id, &cancel_flag, &app).await
-    } else {
-        upload_single_file(session_id, local, &remote_dir, &file_name, &transfer_id, 0, 1, 0, 0, &cancel_flag, &app).await
-    };
+    let result = async {
+        let upload = open_upload_session(&app, session_id).await?;
+        if local.is_dir() {
+            upload_dir_recursive(session_id, upload.as_ref(), local, &remote_dir, &transfer_id, &cancel_flag, &app).await
+        } else {
+            upload_single_file(session_id, upload.as_ref(), local, &remote_dir, &file_name, &transfer_id, 0, 1, 0, 0, &cancel_flag, &app).await
+        }
+    }.await;
 
     let cancelled = cancel_flag.load(Ordering::Relaxed);
     {
@@ -57,7 +61,7 @@ pub async fn sftp_upload(
         speed_bps: 0,
         total_bytes_all: 0,
         bytes_transferred_all: 0,
-        status: if cancelled { "cancelled" } else { "done" }.to_string(),
+        status: if cancelled { "cancelled" } else if result.is_err() { "error" } else { "done" }.to_string(),
     });
 
     match result {
@@ -69,6 +73,7 @@ pub async fn sftp_upload(
 
 async fn upload_single_file(
     session_id: u32,
+    upload: Option<&UploadSession>,
     local_path: &std::path::Path,
     remote_dir: &str,
     file_name: &str,
@@ -93,41 +98,16 @@ async fn upload_single_file(
         format!("{}/{}", remote_dir.trim_end_matches('/'), file_name)
     };
 
-    let session_arc = get_session(app, session_id).await?;
-    let sftp = session_arc.lock().await;
-
-    let mut remote_file = timeout(SFTP_OP_TIMEOUT, sftp.create(&remote_path))
-        .await
-        .map_err(|_| timeout_msg("Create remote file"))?
-        .map_err(map_sftp_error)?;
-
-    drop(sftp);
-
     let mut local_file = tokio::fs::File::open(local_path).await.map_err(map_local_error)?;
-    let mut buf = vec![0u8; CHUNK_SIZE];
     let mut bytes_written: u64 = 0;
     let mut last_emit = std::time::Instant::now();
     let mut window_start = std::time::Instant::now();
     let mut window_bytes: u64 = 0;
     let mut speed: u64 = 0;
 
-    loop {
-        if cancel_flag.load(Ordering::Relaxed) {
-            return Err("Transfer cancelled".to_string());
-        }
-
-        use tokio::io::AsyncReadExt;
-        let n = local_file.read(&mut buf).await.map_err(map_local_error)?;
-        if n == 0 { break; }
-
-        use tokio::io::AsyncWriteExt;
-        timeout(SFTP_TRANSFER_TIMEOUT, remote_file.write_all(&buf[..n]))
-            .await
-            .map_err(|_| timeout_msg("Upload data"))?
-            .map_err(|e| format!("Write error: {}", e))?;
-
-        bytes_written += n as u64;
-        window_bytes += n as u64;
+    let mut report_progress = |confirmed: u64| {
+        window_bytes += confirmed - bytes_written;
+        bytes_written = confirmed;
 
         let window_elapsed = window_start.elapsed().as_secs_f64();
         if window_elapsed >= 3.0 {
@@ -153,6 +133,49 @@ async fn upload_single_file(
                 status: "uploading".to_string(),
             });
         }
+    };
+
+    if let Some(upload) = upload {
+        let span = tracing::info_span!("sftp_upload", session_id, %transfer_id);
+        upload.upload(&mut local_file, &remote_path, cancel_flag, &mut report_progress)
+            .instrument(span).await?;
+    } else {
+        info!(session_id, %transfer_id, "Using sequential SFTP upload");
+        // Compatibility path for servers which reject an additional channel.
+        let session_arc = get_session(app, session_id).await?;
+        let sftp = session_arc.lock().await;
+        let mut remote_file = timeout(SFTP_OP_TIMEOUT, sftp.create(&remote_path))
+            .await
+            .map_err(|_| timeout_msg("Create remote file"))?
+            .map_err(map_sftp_error)?;
+        drop(sftp);
+
+        let result = async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = vec![0u8; CHUNK_SIZE];
+            let mut confirmed = 0;
+            loop {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("Transfer cancelled".to_string());
+                }
+                let n = local_file.read(&mut buf).await.map_err(map_local_error)?;
+                if n == 0 { break; }
+                timeout(SFTP_TRANSFER_TIMEOUT, remote_file.write_all(&buf[..n]))
+                    .await
+                    .map_err(|_| timeout_msg("Upload data"))?
+                    .map_err(|e| format!("Write error: {}", e))?;
+                confirmed += n as u64;
+                report_progress(confirmed);
+            }
+            Ok(())
+        }.await;
+
+        use tokio::io::AsyncWriteExt;
+        let close_result = timeout(SFTP_OP_TIMEOUT, remote_file.shutdown())
+            .await
+            .map_err(|_| timeout_msg("Close remote file"))
+            .and_then(|result| result.map_err(|e| format!("Close error: {}", e)));
+        result.and(close_result)?;
     }
 
     let _ = app.emit("transfer-progress", TransferProgress {
@@ -168,14 +191,12 @@ async fn upload_single_file(
         status: "uploading".to_string(),
     });
 
-    use tokio::io::AsyncWriteExt;
-    let _ = timeout(SFTP_OP_TIMEOUT, remote_file.shutdown()).await;
-
     Ok(())
 }
 
 async fn upload_dir_recursive(
     session_id: u32,
+    upload: Option<&UploadSession>,
     local_dir: &std::path::Path,
     remote_base: &str,
     transfer_id: &str,
@@ -253,7 +274,7 @@ async fn upload_dir_recursive(
         let remote_dir = if remote_dir.is_empty() { "/".to_string() } else { remote_dir };
 
         let file_size = tokio::fs::metadata(local_path).await.map(|m| m.len()).unwrap_or(0);
-        upload_single_file(session_id, local_path, &remote_dir, &file_name, transfer_id, i as u32, files_total, total_bytes_all, bytes_done_before, cancel_flag, app).await?;
+        upload_single_file(session_id, upload, local_path, &remote_dir, &file_name, transfer_id, i as u32, files_total, total_bytes_all, bytes_done_before, cancel_flag, app).await?;
         bytes_done_before += file_size;
     }
 
@@ -312,79 +333,83 @@ pub async fn sftp_upload_paths(
         transfers.insert(transfer_id.clone(), cancel_flag.clone());
     }
 
-    let mut all_files: Vec<(std::path::PathBuf, String, String)> = Vec::new();
-    for (i, path) in paths.iter().enumerate() {
-        let local = std::path::Path::new(path);
-        let file_name = dest_names.as_ref()
-            .and_then(|n| n.get(i).cloned())
-            .unwrap_or_else(|| {
-                local.file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "unknown".to_string())
-            });
+    let result = async {
+        let mut all_files: Vec<(std::path::PathBuf, String, String)> = Vec::new();
+        for (i, path) in paths.iter().enumerate() {
+            let local = std::path::Path::new(path);
+            let file_name = dest_names.as_ref()
+                .and_then(|n| n.get(i).cloned())
+                .unwrap_or_else(|| {
+                    local.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "unknown".to_string())
+                });
 
-        if local.is_dir() {
-            let mut dir_files: Vec<(std::path::PathBuf, String)> = Vec::new();
-            collect_local_files(local, local, &remote_dir, &mut dir_files).map_err(map_local_error)?;
+            if local.is_dir() {
+                let mut dir_files: Vec<(std::path::PathBuf, String)> = Vec::new();
+                collect_local_files(local, local, &remote_dir, &mut dir_files).map_err(map_local_error)?;
 
-            let mut dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for (_, rp) in &dir_files {
-                if let Some(pos) = rp.rfind('/') {
-                    let parent = &rp[..pos];
-                    let parts: Vec<&str> = parent.split('/').filter(|s| !s.is_empty()).collect();
-                    let mut cur = String::new();
-                    for part in parts {
-                        cur = if cur.is_empty() { format!("/{}", part) } else { format!("{}/{}", cur, part) };
-                        dirs.insert(cur.clone());
+                let mut dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for (_, rp) in &dir_files {
+                    if let Some(pos) = rp.rfind('/') {
+                        let parent = &rp[..pos];
+                        let parts: Vec<&str> = parent.split('/').filter(|s| !s.is_empty()).collect();
+                        let mut cur = String::new();
+                        for part in parts {
+                            cur = if cur.is_empty() { format!("/{}", part) } else { format!("{}/{}", cur, part) };
+                            dirs.insert(cur.clone());
+                        }
                     }
                 }
-            }
-            {
-                let session_arc = get_session(&app, session_id).await?;
-                let sftp = session_arc.lock().await;
-                let mut sorted_dirs: Vec<String> = dirs.into_iter().collect();
-                sorted_dirs.sort();
-                for dir in &sorted_dirs {
-                    let exists = timeout(SFTP_STAT_TIMEOUT, sftp.try_exists(dir.as_str()))
-                        .await
-                        .map_err(|_| timeout_msg("Check dir"))?
-                        .map_err(map_sftp_error)?;
-                    if !exists {
-                        let _ = timeout(SFTP_OP_TIMEOUT, sftp.create_dir(dir.as_str())).await;
+                {
+                    let session_arc = get_session(&app, session_id).await?;
+                    let sftp = session_arc.lock().await;
+                    let mut sorted_dirs: Vec<String> = dirs.into_iter().collect();
+                    sorted_dirs.sort();
+                    for dir in &sorted_dirs {
+                        let exists = timeout(SFTP_STAT_TIMEOUT, sftp.try_exists(dir.as_str()))
+                            .await
+                            .map_err(|_| timeout_msg("Check dir"))?
+                            .map_err(map_sftp_error)?;
+                        if !exists {
+                            let _ = timeout(SFTP_OP_TIMEOUT, sftp.create_dir(dir.as_str())).await;
+                        }
                     }
                 }
+
+                for (lp, rp) in dir_files {
+                    let (rd, fn_) = match rp.rfind('/') {
+                        Some(pos) => (rp[..pos].to_string(), rp[pos + 1..].to_string()),
+                        None => ("/".to_string(), rp),
+                    };
+                    let rd = if rd.is_empty() { "/".to_string() } else { rd };
+                    all_files.push((lp, rd, fn_));
+                }
+            } else {
+                all_files.push((local.to_path_buf(), remote_dir.clone(), file_name));
             }
+        }
 
-            for (lp, rp) in dir_files {
-                let (rd, fn_) = match rp.rfind('/') {
-                    Some(pos) => (rp[..pos].to_string(), rp[pos + 1..].to_string()),
-                    None => ("/".to_string(), rp),
-                };
-                let rd = if rd.is_empty() { "/".to_string() } else { rd };
-                all_files.push((lp, rd, fn_));
+        let files_total = all_files.len() as u32;
+        let mut total_bytes_all: u64 = 0;
+        for (lp, _, _) in &all_files {
+            if let Ok(meta) = tokio::fs::metadata(lp).await {
+                total_bytes_all += meta.len();
             }
-        } else {
-            all_files.push((local.to_path_buf(), remote_dir.clone(), file_name));
         }
-    }
 
-    let files_total = all_files.len() as u32;
-    let mut total_bytes_all: u64 = 0;
-    for (lp, _, _) in &all_files {
-        if let Ok(meta) = tokio::fs::metadata(lp).await {
-            total_bytes_all += meta.len();
+        let upload = open_upload_session(&app, session_id).await?;
+        let mut bytes_done_before: u64 = 0;
+        for (i, (local_path, rdir, fname)) in all_files.iter().enumerate() {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Transfer cancelled".to_string());
+            }
+            let file_size = tokio::fs::metadata(local_path).await.map(|m| m.len()).unwrap_or(0);
+            upload_single_file(session_id, upload.as_ref(), local_path, rdir, fname, &transfer_id, i as u32, files_total, total_bytes_all, bytes_done_before, &cancel_flag, &app).await?;
+            bytes_done_before += file_size;
         }
-    }
-
-    let mut bytes_done_before: u64 = 0;
-    for (i, (local_path, rdir, fname)) in all_files.iter().enumerate() {
-        if cancel_flag.load(Ordering::Relaxed) {
-            break;
-        }
-        let file_size = tokio::fs::metadata(local_path).await.map(|m| m.len()).unwrap_or(0);
-        upload_single_file(session_id, local_path, rdir, fname, &transfer_id, i as u32, files_total, total_bytes_all, bytes_done_before, &cancel_flag, &app).await?;
-        bytes_done_before += file_size;
-    }
+        Ok(())
+    }.await;
 
     let cancelled = cancel_flag.load(Ordering::Relaxed);
     {
@@ -403,10 +428,14 @@ pub async fn sftp_upload_paths(
         speed_bps: 0,
         total_bytes_all: 0,
         bytes_transferred_all: 0,
-        status: if cancelled { "cancelled" } else { "done" }.to_string(),
+        status: if cancelled { "cancelled" } else if result.is_err() { "error" } else { "done" }.to_string(),
     });
 
-    Ok(())
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if e == "Transfer cancelled" => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[tauri::command]

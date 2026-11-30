@@ -18,13 +18,13 @@ export default function TransferBar({ transfer }: Props) {
     );
   }
 
-  if (transfer.status === "cancelled") {
+  if (transfer.status === "cancelled" || transfer.status === "error") {
     return (
       <div style={{
         padding: "4px 12px", borderTop: "1px solid #161925", background: "#0e1220",
-        fontSize: 11, color: "#f59e0b", flexShrink: 0,
+        fontSize: 11, color: transfer.status === "error" ? "#ef4444" : "#f59e0b", flexShrink: 0,
       }}>
-        Transfer cancelled
+        {transfer.status === "error" ? "Transfer failed" : "Transfer cancelled"}
       </div>
     );
   }

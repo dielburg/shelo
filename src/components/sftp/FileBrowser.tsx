@@ -608,7 +608,7 @@ export default function FileBrowser({ pane }: Props) {
       if (transferOwnerPaneId !== null && transferOwnerPaneId !== pane.id) return;
       const p = event.payload;
       if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
-      if (p.status === "done" || p.status === "cancelled") {
+      if (p.status === "done" || p.status === "cancelled" || p.status === "error") {
         setTransfer(p);
         if (p.status === "done") listDir(currentPath);
         hideTimer = setTimeout(() => setTransfer(null), 3000);

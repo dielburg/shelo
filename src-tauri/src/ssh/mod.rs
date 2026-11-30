@@ -591,6 +591,8 @@ async fn ssh_authenticate_and_verify(
 
 pub(crate) fn make_ssh_config() -> Arc<client::Config> {
     Arc::new(client::Config {
+        // Avoid holding small SSH packets while waiting for TCP acknowledgements.
+        nodelay: true,
         keepalive_interval: Some(KEEPALIVE_INTERVAL),
         keepalive_max: 3,
         inactivity_timeout: None,

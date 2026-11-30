@@ -118,14 +118,14 @@ export default function HostsPanel({ onConnect }: Props) {
   }, [loadHosts]);
 
   return (
-    <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden", userSelect: "none", WebkitUserSelect: "none", cursor: "default" }}>
+    <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", overflow: "hidden", userSelect: "none", WebkitUserSelect: "none", cursor: "default" }}>
       <div style={{ height: 36, flexShrink: 0, borderBottom: "1px solid #161925", background: "#080a0f", display: "flex", alignItems: "center", position: "relative" }}>
         <div data-tauri-drag-region style={{ position: "absolute", inset: 0 }} />
         <WindowControls />
       </div>
 
       <div style={{ flex: 1, overflow: "auto", padding: "20px 24px" }}>
-        <div style={{ maxWidth: 520, margin: "0 auto" }}>
+        <div style={{ maxWidth: view === "form" ? 520 : undefined, margin: "0 auto" }}>
           {view === "list" ? (
             <HostListView
               hosts={hosts}
@@ -716,7 +716,7 @@ function HostList({ hosts, onEdit, onDelete, onConnect, collapsed, onToggleGroup
             {group} · {groupHosts.length}
           </div>
           {(!collapsed.has(group) || searchActive) && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 360px), 1fr))", gap: "4px 12px" }}>
               {groupHosts.map(host => (
                 <HostRow key={host.id} host={host} onEdit={onEdit} onDelete={onDelete} onConnect={onConnect} />
               ))}
@@ -741,7 +741,7 @@ function HostRow({ host, onEdit, onDelete, onConnect }: {
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       style={{
-        display: "flex", alignItems: "center", justifyContent: "space-between",
+        display: "flex", alignItems: "center", justifyContent: "space-between", minWidth: 0,
         padding: "10px 12px", borderRadius: 8,
         background: hovered ? "#111522" : "#0b0d12",
         border: "1px solid", borderColor: hovered ? "#1e2330" : "transparent",
@@ -763,13 +763,13 @@ function HostRow({ host, onEdit, onDelete, onConnect }: {
             {host.jump_path && host.jump_path.length > 0 && (
               <span style={{
                 fontSize: 8, background: "#667eea22", color: "#667eea",
-                padding: "1px 5px", borderRadius: 3, fontWeight: 600,
+                padding: "1px 5px", borderRadius: 3, fontWeight: 600, flexShrink: 0, whiteSpace: "nowrap",
               }}>
                 {host.jump_path.length} hop{host.jump_path.length !== 1 ? "s" : ""}
               </span>
             )}
           </div>
-          <div style={{ fontSize: 10, color: "#4a5568", marginTop: 1 }}>
+          <div style={{ fontSize: 10, color: "#4a5568", marginTop: 1, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
             {host.username ? `${host.username}@` : ""}{host.hostname}:{host.port}
           </div>
         </div>
