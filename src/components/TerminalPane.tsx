@@ -8,6 +8,12 @@ import { KeyBinding, matchesBinding } from "../lib/shortcuts";
 import ConnectionScreen, { ConnectionStage } from "./ConnectionScreen";
 import "@xterm/xterm/css/xterm.css";
 
+const FONT_FAMILY = "'JetBrainsMono Nerd Font', 'JetBrains Mono', monospace";
+const fontsReady = Promise.all([
+  document.fonts.load("400 13px 'JetBrains Mono'"),
+  document.fonts.load("700 13px 'JetBrains Mono'"),
+]).catch(() => {});
+
 interface Props {
   sessionId: number;
   isFocused: boolean;
@@ -133,6 +139,7 @@ export default function TerminalPane({ sessionId, isFocused, isVisible, kind, ho
       showToast("Copied");
     }
     setCtxMenu(null);
+    term.focus();
   }, [showToast]);
 
   const handleCtxPaste = useCallback(() => {
@@ -145,11 +152,15 @@ export default function TerminalPane({ sessionId, isFocused, isVisible, kind, ho
       }
     }).catch(console.error);
     setCtxMenu(null);
+    term.focus();
   }, [showToast]);
 
   const handleCtxSelectAll = useCallback(() => {
     const term = termRef.current;
-    if (term) term.selectAll();
+    if (term) {
+      term.selectAll();
+      term.focus();
+    }
     setCtxMenu(null);
   }, []);
 
@@ -264,7 +275,7 @@ export default function TerminalPane({ sessionId, isFocused, isVisible, kind, ho
         white: "#e2e8f0",
         brightWhite: "#f8fafc",
       },
-      fontFamily: "'JetBrainsMono Nerd Font', 'JetBrains Mono', monospace",
+      fontFamily: FONT_FAMILY,
       fontWeight: 400,
       fontWeightBold: 700,
       fontSize,
@@ -284,6 +295,19 @@ export default function TerminalPane({ sessionId, isFocused, isVisible, kind, ho
     const writeCmd = kind === "ssh" ? "write_to_ssh" : "write_to_pty";
     const resizeCmd = kind === "ssh" ? "resize_ssh" : "resize_pty";
     const closeCmd = kind === "ssh" ? "close_ssh_session" : "close_pty_session";
+
+    let disposed = false;
+    fontsReady.then(() => {
+      if (disposed) return;
+      // Re-assigning the font family forces xterm to re-measure the cell size.
+      term.options.fontFamily = "monospace";
+      term.options.fontFamily = FONT_FAMILY;
+      if (!containerRef.current || containerRef.current.offsetParent === null) return;
+      try {
+        fitAddon.fit();
+        invoke(resizeCmd, { sessionId, rows: term.rows, cols: term.cols }).catch(console.error);
+      } catch {}
+    });
 
     let initTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -421,6 +445,7 @@ export default function TerminalPane({ sessionId, isFocused, isVisible, kind, ho
     containerRef.current.addEventListener("wheel", wheelHandler, { passive: false });
 
     return () => {
+      disposed = true;
       if (initTimer) clearTimeout(initTimer);
       if (countdownRef.current) clearInterval(countdownRef.current);
       unlistenOutput.then(fn => fn());
